@@ -2046,6 +2046,49 @@
         return new Date(year, month - 1, date).toISOString();
       }
 
+      function withCloudReadTimeout(promise, timeoutMs = 15000) {
+        let timeoutId;
+        return Promise.race([
+          promise,
+          new Promise((_, reject) => {
+            timeoutId = window.setTimeout(
+              () => reject(new Error("Firebase check timed out. Showing this iPad's saved orders; check the connection and try again.")),
+              timeoutMs
+            );
+          }),
+        ]).finally(() => window.clearTimeout(timeoutId));
+      }
+
+      function readCloudValue(targetRef, timeoutMs = 15000) {
+        return new Promise((resolve, reject) => {
+          let settled = false;
+          let timeoutId = null;
+          const cleanup = () => {
+            if (timeoutId) window.clearTimeout(timeoutId);
+            targetRef.off("value", handleValue);
+          };
+          const handleValue = (snapshot) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            resolve(snapshot);
+          };
+          const handleError = (error) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(error);
+          };
+          timeoutId = window.setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(new Error("Firebase read timed out; waiting for the cloud connection."));
+          }, timeoutMs);
+          targetRef.on("value", handleValue, handleError);
+        });
+      }
+
       function cloudMenuItems(items) {
         return (items || []).map(({ image: unusedImage, ...item }) => item);
       }
@@ -9514,8 +9557,10 @@
             cloudPayloadCacheRef.current
           );
           const patch = cloudPayloadDiff(lastRemotePayloadRef.current, nextPayload);
-          lastCloudRelevantRefsRef.current = relevantRefs;
-          if (!Object.keys(patch).length) return;
+          if (!Object.keys(patch).length) {
+            lastCloudRelevantRefsRef.current = relevantRefs;
+            return;
+          }
 
           pendingRemoteWriteRef.current = true;
           queuedRemoteWriteRef.current = false;
@@ -9555,7 +9600,7 @@
           setSalesHistoryLoading(true);
           setSyncStatus({ kind: "syncing", label: "Syncing", message: "Loading complete Firebase sales history" });
           try {
-            const paymentsSnapshot = await remoteRef.current.child("payments").once("value");
+            const paymentsSnapshot = await readCloudValue(remoteRef.current.child("payments"));
             const cloudPayments = entityMapToList(paymentsSnapshot.val() || {});
             const mergedPayments = mergeEntityLists(
               cloudPayments,
@@ -9619,11 +9664,24 @@
               (ticket) => !ticket.deletedAt && kitchenTicketDay(ticket) === todayKey()
             ).length;
             const message = `Firebase checked: ${todayCount} kitchen orders loaded for today.`;
+            kitchenRefreshRetryDelayRef.current = 5000;
+            if (kitchenRefreshRetryTimerRef.current) {
+              clearTimeout(kitchenRefreshRetryTimerRef.current);
+              kitchenRefreshRetryTimerRef.current = null;
+            }
             setSyncStatus({ kind: "online", label: "Cloud", message });
             return { ok: true, message };
           } catch (error) {
             const message = error?.message || "Kitchen order refresh failed.";
             setSyncStatus({ kind: "error", label: "Error", message });
+            if (!kitchenRefreshRetryTimerRef.current) {
+              const retryDelay = kitchenRefreshRetryDelayRef.current;
+              kitchenRefreshRetryDelayRef.current = Math.min(retryDelay * 2, 60000);
+              kitchenRefreshRetryTimerRef.current = setTimeout(() => {
+                kitchenRefreshRetryTimerRef.current = null;
+                if (remoteReadyRef.current) refreshCloudKitchenTickets();
+              }, retryDelay);
+            }
             return { ok: false, message };
           }
         }
@@ -9760,6 +9818,23 @@
             });
           }
 
+          function clearCloudReconnectTimer() {
+            if (cloudReconnectTimer) {
+              clearTimeout(cloudReconnectTimer);
+              cloudReconnectTimer = null;
+            }
+          }
+
+          function scheduleCloudReconnect() {
+            if (cancelled || cloudReconnectTimer || remoteReadyRef.current) return;
+            const delay = cloudReconnectDelayMs;
+            cloudReconnectDelayMs = Math.min(cloudReconnectDelayMs * 2, 60000);
+            cloudReconnectTimer = setTimeout(() => {
+              cloudReconnectTimer = null;
+              if (!cancelled && !remoteReadyRef.current) connectCloud();
+            }, delay);
+          }
+
           function addListener(targetRef, eventName, handler) {
             targetRef.on(eventName, handler, handleCloudReadError);
             listenerBindings.push({ targetRef, eventName, handler });
@@ -9862,7 +9937,7 @@
               return { collection, refs: [collectionRefs[collection]] };
             });
             const refs = [configRef, ...collectionReadPlans.flatMap((plan) => plan.refs)];
-            const snapshots = await Promise.all(refs.map((targetRef) => targetRef.once("value")));
+            const snapshots = await Promise.all(refs.map((targetRef) => readCloudValue(targetRef)));
             const payload = {
               schemaVersion: Number(schemaSnapshot.val() || CLOUD_SCHEMA_VERSION),
               deviceId: "",
@@ -9939,9 +10014,11 @@
                   message: `Low-data cloud ${displayTime()}`,
                 });
                 attachGranularListeners(granular.configRef, granular.collectionRefs);
+                clearCloudReconnectTimer();
+                cloudReconnectDelayMs = 5000;
               } else {
                 const legacyRef = database.ref(cloudStatePath(cloudConfig));
-                const legacySnapshot = await legacyRef.once("value");
+                const legacySnapshot = await readCloudValue(legacyRef);
                 if (cancelled) return;
                 const legacyPayload = legacySnapshot.val();
                 const migratedState = legacyPayload?.state
@@ -10020,11 +10097,20 @@
 
           return () => {
             cancelled = true;
+            clearCloudReconnectTimer();
             window.removeEventListener("online", handleNetworkOnline);
             window.removeEventListener("offline", handleNetworkOffline);
             window.removeEventListener("pageshow", handleAppResume);
             document.removeEventListener("visibilitychange", handleAppResume);
             if (remoteWriteTimerRef.current) clearTimeout(remoteWriteTimerRef.current);
+            if (remoteWriteRetryTimerRef.current) {
+              clearTimeout(remoteWriteRetryTimerRef.current);
+              remoteWriteRetryTimerRef.current = null;
+            }
+            if (kitchenRefreshRetryTimerRef.current) {
+              clearTimeout(kitchenRefreshRetryTimerRef.current);
+              kitchenRefreshRetryTimerRef.current = null;
+            }
             if (remoteMergeTimer) clearTimeout(remoteMergeTimer);
             listenerBindings.forEach(({ targetRef, eventName, handler }) => {
               targetRef.off(eventName, handler);
