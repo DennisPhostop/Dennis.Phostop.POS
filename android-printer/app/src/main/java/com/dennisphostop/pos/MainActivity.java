@@ -20,6 +20,7 @@ import android.print.PrintDocumentAdapter;
 import android.print.PrintManager;
 import android.provider.MediaStore;
 import android.util.Base64;
+import android.util.Log;
 import android.view.Gravity;
 import android.view.ViewGroup;
 import android.widget.Button;
@@ -127,10 +128,16 @@ public class MainActivity extends Activity {
             @Override
             public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail detail) {
                 if (view != webView) return true;
+                Log.e(
+                        "PhoStopPOS",
+                        "WebView renderer exited; didCrash=" + detail.didCrash()
+                                + ", priorityAtExit=" + detail.rendererPriorityAtExit()
+                                + ", url=" + view.getUrl()
+                );
                 removeWebView(view);
                 rendererRecoveryAttempts++;
                 if (rendererRecoveryAttempts <= 2) {
-                    webViewContainer.postDelayed(() -> loadPosPage(), 900);
+                    webViewContainer.postDelayed(() -> loadPosPage(), 2500);
                 } else {
                     showNativeError("The POS page stopped unexpectedly. Tap Retry to reopen it.");
                 }
