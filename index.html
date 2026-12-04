@@ -9668,11 +9668,14 @@
 
           setSyncStatus({ kind: "syncing", label: "Syncing", message: "Downloading kitchen orders" });
           try {
-            const ticketsSnapshot = await remoteRef.current
+            const rootRef = remoteRef.current;
+            const ticketsSnapshot = await readCloudValue(rootRef
               .child("kitchenTickets")
               .orderByChild("createdAt")
-              .startAt(businessDayStartIso())
-              .once("value");
+              .startAt(businessDayStartIso()));
+            if (rootRef !== remoteRef.current) {
+              return { ok: false, message: "Firebase settings changed during the order refresh." };
+            }
             const remoteTicketMap = entityListToMap(entityMapToList(ticketsSnapshot.val() || {}));
             lastRemotePayloadRef.current = {
               ...lastRemotePayloadRef.current,
@@ -9816,6 +9819,9 @@
           let cancelled = false;
           let ref = null;
           let remoteMergeTimer = null;
+          let cloudReconnectTimer = null;
+          let cloudReconnectDelayMs = 5000;
+          let connectedRef = null;
           let preferRemoteConfig = false;
           let connectInProgress = false;
           let lastKitchenResumeRefreshAt = 0;
@@ -9943,7 +9949,7 @@
           }
 
           async function readGranularPayload(rootRef) {
-            const schemaSnapshot = await rootRef.child("schemaVersion").once("value");
+            const schemaSnapshot = await readCloudValue(rootRef.child("schemaVersion"));
             if (!schemaSnapshot.exists()) return null;
             const configRef = rootRef.child("config");
             const collectionRefs = Object.fromEntries(
@@ -10003,12 +10009,32 @@
                 firebase.apps.find((item) => item.name === appName) ||
                 firebase.initializeApp(firebaseOptions(cloudConfig), appName);
               const database = firebase.database(app);
+              if (!connectedRef) {
+                connectedRef = database.ref(".info/connected");
+                addListener(connectedRef, "value", (snapshot) => {
+                  if (cancelled) return;
+                  if (snapshot.val() === true) {
+                    cloudReconnectDelayMs = 5000;
+                    clearCloudReconnectTimer();
+                    if (!remoteReadyRef.current) {
+                      connectCloud();
+                    } else {
+                      flushCloudState();
+                      refreshCloudKitchenTickets();
+                    }
+                  } else if (remoteReadyRef.current) {
+                    setSyncStatus({ kind: "offline", label: "Offline", message: "Firebase disconnected; waiting to reconnect" });
+                  }
+                });
+              }
               ref = database.ref(cloudV2Path(cloudConfig));
               remoteRef.current = ref;
-              const [granular, deviceStateSnapshot] = await Promise.all([
-                readGranularPayload(ref),
-                ref.child(`kdsDeviceState/${sanitizeCloudPath(deviceIdRef.current)}`).once("value"),
-              ]);
+              const [granular, deviceStateSnapshot] = await withCloudReadTimeout(
+                Promise.all([
+                  readGranularPayload(ref),
+                  readCloudValue(ref.child(`kdsDeviceState/${sanitizeCloudPath(deviceIdRef.current)}`)),
+                ])
+              );
               if (cancelled) return;
 
               const savedDeviceState = deviceStateSnapshot.val();
@@ -10081,9 +10107,13 @@
                   CLOUD_ENTITY_COLLECTIONS.map((collection) => [collection, ref.child(collection)])
                 );
                 attachGranularListeners(configRef, collectionRefs);
+                clearCloudReconnectTimer();
+                cloudReconnectDelayMs = 5000;
               }
             } catch (error) {
+              if (cancelled) return;
               setSyncStatus({ kind: "error", label: "Error", message: error.message || "Cloud connection failed" });
+              scheduleCloudReconnect();
             } finally {
               connectInProgress = false;
               // Wait for this KDS's hidden/progress state and today's cloud

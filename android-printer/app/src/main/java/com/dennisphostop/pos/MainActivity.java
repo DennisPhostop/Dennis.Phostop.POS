@@ -43,6 +43,7 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class MainActivity extends Activity {
     private static final String POS_URL = "https://dennisphostop.github.io/Dennis.Phostop.POS/";
@@ -66,7 +67,7 @@ public class MainActivity extends Activity {
     }
 
     private void loadPosPage() {
-        if (isFinishing() || webViewContainer == null) return;
+        if (isFinishing() || isDestroyed() || webViewContainer == null) return;
 
         WebView nextWebView = new WebView(this);
         nextWebView.setLayoutParams(new ViewGroup.LayoutParams(
@@ -127,14 +128,14 @@ public class MainActivity extends Activity {
 
             @Override
             public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail detail) {
-                if (view != webView) return true;
+                boolean wasCurrent = view == webView;
                 Log.e(
                         "PhoStopPOS",
                         "WebView renderer exited; didCrash=" + detail.didCrash()
                                 + ", priorityAtExit=" + detail.rendererPriorityAtExit()
-                                + ", url=" + view.getUrl()
                 );
-                removeWebView(view);
+                destroyWebView(view);
+                if (!wasCurrent) return true;
                 rendererRecoveryAttempts++;
                 if (rendererRecoveryAttempts <= 2) {
                     webViewContainer.postDelayed(() -> loadPosPage(), 2500);
@@ -152,11 +153,18 @@ public class MainActivity extends Activity {
 
     private void removeWebView(WebView view) {
         if (view == null) return;
-        if (webViewContainer != null) webViewContainer.removeView(view);
         view.removeJavascriptInterface("AndroidPrinter");
         view.stopLoading();
+        destroyWebView(view);
+    }
+
+    private void destroyWebView(WebView view) {
+        if (view == webView) {
+            webView = null;
+            if (printerBridge != null) printerBridge.attachWebView(null);
+        }
+        if (webViewContainer != null) webViewContainer.removeView(view);
         view.destroy();
-        if (webView == view) webView = null;
     }
 
     private void showNativeError(String message) {
@@ -257,12 +265,8 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
-        if (printerBridge != null) printerBridge.close();
-        if (webView != null) {
-            webView.stopLoading();
-            webView.destroy();
-            webView = null;
-        }
+        removeWebView(webView);
+        if (printerBridge != null) printerBridge.shutdown();
         super.onDestroy();
     }
 
@@ -273,14 +277,15 @@ public class MainActivity extends Activity {
         private static final String LAST_PRINTER_NAME = "last_printer_name";
         private final Activity activity;
         private final Context context;
-        private WebView webView;
+        private volatile WebView webView;
         private final BluetoothAdapter adapter;
         private final SharedPreferences preferences;
         private BluetoothSocket socket;
         private OutputStream outputStream;
         private String connectedName = "";
         private String connectedAddress = "";
-        private volatile boolean autoConnecting = false;
+        private final AtomicBoolean autoConnecting = new AtomicBoolean();
+        private volatile boolean closed;
 
         PrinterBridge(Activity activity, WebView webView) {
             this.activity = activity;
@@ -291,7 +296,7 @@ public class MainActivity extends Activity {
             this.preferences = activity.getSharedPreferences(PRINTER_PREFS, Context.MODE_PRIVATE);
         }
 
-        synchronized void attachWebView(WebView nextWebView) {
+        void attachWebView(WebView nextWebView) {
             this.webView = nextWebView;
         }
 
@@ -339,6 +344,7 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public synchronized String connect(String address) {
+            if (closed) return failure("Printer session is closed.");
             if (adapter == null) return failure("Bluetooth is not available on this tablet.");
             if (!adapter.isEnabled()) return failure("Turn on Bluetooth in Redmi settings first.");
             if (!hasConnectPermission()) return failure("Allow Nearby devices permission, then try again.");
@@ -384,7 +390,7 @@ public class MainActivity extends Activity {
                 return new JSONObject()
                         .put("ok", true)
                         .put("connected", connected)
-                        .put("connecting", autoConnecting)
+                        .put("connecting", autoConnecting.get())
                         .put("name", connected ? connectedName : preferences.getString(LAST_PRINTER_NAME, ""))
                         .put("address", connected ? connectedAddress : "")
                         .put("rememberedAddress", preferences.getString(LAST_PRINTER_ADDRESS, ""))
@@ -394,32 +400,38 @@ public class MainActivity extends Activity {
             }
         }
 
-        synchronized void autoConnectLastPrinter() {
-            if (autoConnecting || (socket != null && socket.isConnected() && outputStream != null)) return;
-            if (adapter == null || !adapter.isEnabled() || !hasConnectPermission()) return;
-            final String address = preferences.getString(LAST_PRINTER_ADDRESS, "");
-            if (address == null || address.trim().isEmpty()) return;
-
-            autoConnecting = true;
+        void autoConnectLastPrinter() {
+            if (closed || !autoConnecting.compareAndSet(false, true)) return;
             new Thread(() -> {
                 try {
-                    String result = connect(address);
-                    if (!result.contains("\"ok\":true")) {
-                        try {
-                            Thread.sleep(1200);
-                        } catch (InterruptedException ignored) {
-                            Thread.currentThread().interrupt();
-                        }
-                        connect(address);
+                    if (connectRememberedPrinter()) {
+                        Thread.sleep(1200);
+                        connectRememberedPrinter();
                     }
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
                 } finally {
-                    autoConnecting = false;
+                    autoConnecting.set(false);
                 }
             }, "pos-printer-reconnect").start();
         }
 
+        private synchronized boolean connectRememberedPrinter() {
+            if (closed || (socket != null && socket.isConnected() && outputStream != null)) return false;
+            if (adapter == null || !hasConnectPermission() || !adapter.isEnabled()) return false;
+            String address = preferences.getString(LAST_PRINTER_ADDRESS, "");
+            if (address == null || address.trim().isEmpty()) return false;
+            return !connect(address).contains("\"ok\":true");
+        }
+
+        void shutdown() {
+            closed = true;
+            new Thread(this::close, "pos-printer-close").start();
+        }
+
         @JavascriptInterface
         public synchronized String printBase64(String payload) {
+            if (closed) return failure("Printer session is closed.");
             if (socket == null || !socket.isConnected() || outputStream == null) {
                 String rememberedAddress = preferences.getString(LAST_PRINTER_ADDRESS, "");
                 if (rememberedAddress == null || rememberedAddress.trim().isEmpty()) {
@@ -446,9 +458,12 @@ public class MainActivity extends Activity {
                     : requestedJobName.trim();
             final PrintManager printManager = (PrintManager) activity.getSystemService(Context.PRINT_SERVICE);
             if (printManager == null) return failure("Android print service is not available on this tablet.");
+            WebView target = webView;
+            if (target == null) return failure("The POS page is reopening. Try again after it loads.");
             try {
                 activity.runOnUiThread(() -> {
-                    PrintDocumentAdapter adapter = webView.createPrintDocumentAdapter(jobName);
+                    if (target != webView) return;
+                    PrintDocumentAdapter adapter = target.createPrintDocumentAdapter(jobName);
                     printManager.print(jobName, adapter, new PrintAttributes.Builder().build());
                 });
                 return success("Print dialog opened.");
