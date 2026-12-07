@@ -9551,6 +9551,8 @@
         const pendingRemoteWriteRef = useRef(false);
         const queuedRemoteWriteRef = useRef(false);
         const remoteWriteTimerRef = useRef(null);
+        const kitchenRefreshRetryTimerRef = useRef(null);
+        const kitchenRefreshRetryDelayRef = useRef(5000);
         const localStorageTimerRef = useRef(null);
         const cloudPayloadCacheRef = useRef({ refs: {}, values: {} });
         const lastCloudRelevantRefsRef = useRef(null);
@@ -10171,10 +10173,6 @@
             window.removeEventListener("pageshow", handleAppResume);
             document.removeEventListener("visibilitychange", handleAppResume);
             if (remoteWriteTimerRef.current) clearTimeout(remoteWriteTimerRef.current);
-            if (remoteWriteRetryTimerRef.current) {
-              clearTimeout(remoteWriteRetryTimerRef.current);
-              remoteWriteRetryTimerRef.current = null;
-            }
             if (kitchenRefreshRetryTimerRef.current) {
               clearTimeout(kitchenRefreshRetryTimerRef.current);
               kitchenRefreshRetryTimerRef.current = null;
